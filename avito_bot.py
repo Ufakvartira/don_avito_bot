@@ -47,14 +47,18 @@ STATE_FILE = DATA_DIR / os.getenv("STATE_FILE", "bot_state.json")
 WELCOME_TEMPLATES = [
     "Здравствуйте! Это полноценная студия со своей ванной туалетом и кухней",
     (
-        "Данная цена в объявлении для гостей которые бронируют от 30 дней проживания. "
-        "На ваш период проживания нужно зайти в объявление которое отправлено ниже, "
-        "ввести свои даты если они свободны и далее прислать нам скриншот со стоимостью, "
-        "а мы в свою очередь сделаем вам хорошую скидку за проживание 🙂 "
-        "объявление ниже 👇👇👇"
+        "Цена 1 300 ₽/сутки действует при бронировании от 30 дней.\n\n"
+        "Если нужен более короткий срок — сделаем хорошую скидку по скриншоту. Всего 4 шага:\n\n"
+        f"1. Откройте объявление студии по ссылке ниже 👇\n{STUDIO_AVITO_URL}\n\n"
+        "2. Нажмите «Выбрать даты» (или «Забронировать») и укажите:\n"
+        "• дату заезда и дату выезда;\n"
+        "• количество гостей.\n\n"
+        "3. Когда появится итоговая сумма за весь период (на экране перед оплатой — оплачивать ничего не нужно!), сделайте скриншот этого экрана.\n"
+        "• На iPhone: кнопка питания + увеличение громкости.\n"
+        "• На Android: кнопка питания + уменьшение громкости.\n\n"
+        "4. Отправьте скриншот прямо сюда в чат через значок скрепки / фото — мы проверим его и напишем размер вашей скидки 🙂"
     ),
     STUDIO_AVITO_URL,
-    "Введите ваши даты сделайте скриншот с ценой и сделаем скидку 🙂",
 ]
 
 NO_DATES_TEMPLATE = (
@@ -63,8 +67,18 @@ NO_DATES_TEMPLATE = (
     "напишите, подберем варианты для вас 👍"
 )
 
+NEED_SCREENSHOT_TEMPLATE = (
+    "Без скриншота итоговой цены из объявления студии мы, к сожалению, "
+    "не сможем рассчитать стоимость и скидку 🙂\n\n"
+    "Как только выберете даты по ссылке выше и пришлёте скриншот сюда — сразу посчитаем!"
+)
+
 SCREENSHOT_RECEIVED_TEMPLATE = (
     "Спасибо! Получили скриншот 🙂 Скоро проверим и напишем, какую скидку сможем сделать."
+)
+
+AFTER_SCREENSHOT_TEMPLATE = (
+    "Приняли! Скриншот уже у нас, скоро вернёмся с расчётом стоимости и скидки 🙂"
 )
 
 _token_cache = {"access_token": None, "expires_at": 0.0}
@@ -73,6 +87,7 @@ _token_cache = {"access_token": None, "expires_at": 0.0}
 def load_state() -> dict:
     empty = {
         "welcomed_chats": [],
+        "screenshot_chats": [],
         "processed_msg_ids": [],
         "initialized": False,
     }
@@ -82,6 +97,7 @@ def load_state() -> dict:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {
             "welcomed_chats": list(data.get("welcomed_chats", [])),
+            "screenshot_chats": list(data.get("screenshot_chats", [])),
             "processed_msg_ids": list(data.get("processed_msg_ids", [])),
             "initialized": bool(data.get("initialized", False)),
         }
@@ -94,6 +110,7 @@ def save_state(state: dict) -> None:
     try:
         payload = {
             "welcomed_chats": sorted(set(state["welcomed_chats"])),
+            "screenshot_chats": sorted(set(state["screenshot_chats"])),
             "processed_msg_ids": state["processed_msg_ids"][-2000:],
             "initialized": bool(state["initialized"]),
         }
@@ -280,6 +297,7 @@ async def avito_poll_once(
     chats = await fetch_chats(avito_client, token)
 
     welcomed = set(state["welcomed_chats"])
+    screenshot_chats = set(state["screenshot_chats"])
     processed = set(state["processed_msg_ids"])
     changed = False
 
@@ -297,6 +315,7 @@ async def avito_poll_once(
                     processed.add(mid)
                     state["processed_msg_ids"].append(mid)
         state["welcomed_chats"] = list(welcomed)
+        state["screenshot_chats"] = list(screenshot_chats)
         state["initialized"] = True
         save_state(state)
         log.info(
@@ -328,6 +347,12 @@ async def avito_poll_once(
                 welcomed.add(chat_id)
                 changed = True
 
+        # Собираем все новые входящие сообщения гостя за этот цикл опроса,
+        # чтобы ответить ОДИН раз и наше сообщение всегда оставалось последним
+        new_images: list[str] = []
+        new_texts: list[str] = []
+        has_other_incoming = False
+
         for m in msgs_sorted:
             mid = str(m.get("id", ""))
             if not mid or mid in processed:
@@ -345,15 +370,27 @@ async def avito_poll_once(
                 continue
 
             content = m.get("content") or {}
-            text = str(content.get("text", "")).strip()
-
-            # 1. Гость прислал скриншот с ценой — отправляем фото в MAX (односторонне)
             if msg_type == "image":
-                image_url = _extract_image_url(content)
-                await send_avito_message(avito_client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE)
-                log.info("Обработан скриншот в чате Авито %s", chat_id)
+                new_images.append(_extract_image_url(content))
+            else:
+                text = str(content.get("text", "")).strip()
+                if text:
+                    new_texts.append(text)
+                else:
+                    has_other_incoming = True
 
-                if max_enabled():
+        if not new_images and not new_texts and not has_other_incoming:
+            continue
+
+        # 1. Пришёл скриншот (или несколько) — всегда пересылаем в MAX и подтверждаем гостю
+        if new_images:
+            screenshot_chats.add(chat_id)
+            welcomed.add(chat_id)
+            await send_avito_message(avito_client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE)
+            log.info("Обработан скриншот (%d шт.) в чате Авито %s", len(new_images), chat_id)
+
+            if max_enabled():
+                for image_url in new_images:
                     attachments = None
                     if image_url:
                         uploaded_payload = await upload_image_to_max(max_client, avito_client, image_url)
@@ -388,28 +425,35 @@ async def avito_poll_once(
                                 await send_max_notification(max_client, fallback)
                             except Exception as exc2:
                                 log.error("Не удалось отправить даже текст в MAX: %s", exc2)
-                continue
+            continue
 
-            if not text:
-                continue
+        # 2. Первое сообщение гостя — цепочка из 3 шаблонов
+        if chat_id not in welcomed:
+            welcomed.add(chat_id)
+            await send_welcome_chain(avito_client, token, chat_id)
+            log.info("Отправлена цепочка из %d шаблонов в новый чат %s", len(WELCOME_TEMPLATES), chat_id)
+            continue
 
-            # 2. Первое сообщение гостя — цепочка из 4 шаблонов
-            if chat_id not in welcomed:
-                welcomed.add(chat_id)
-                await send_welcome_chain(avito_client, token, chat_id)
-                log.info("Отправлена цепочка из 4 шаблонов в новый чат %s", chat_id)
-                continue
+        # 3. Если гость уже прислал скриншот и пишет ещё что-то — мягко держим последнее слово
+        if chat_id in screenshot_chats:
+            await send_avito_message(avito_client, token, chat_id, AFTER_SCREENSHOT_TEMPLATE)
+            log.info("Отправлен ответ ожидания после скриншота в чат %s", chat_id)
+            continue
 
-            # 3. Если гость пишет, что пока без дат / узнаёт на будущее
-            if _is_no_dates_message(text):
-                await send_avito_message(avito_client, token, chat_id, NO_DATES_TEMPLATE)
-                log.info("Отправлен шаблон 'нет дат' в чат %s", chat_id)
-                continue
+        # 4. Если гость пишет, что пока без дат / узнаёт на будущее
+        if any(_is_no_dates_message(t) for t in new_texts):
+            await send_avito_message(avito_client, token, chat_id, NO_DATES_TEMPLATE)
+            log.info("Отправлен шаблон 'нет дат' в чат %s", chat_id)
+            continue
 
-            log.info("Новое повторное сообщение в чате %s: %s", chat_id, text[:80])
+        # 5. Любое другое повторное сообщение без скриншота — отвечаем, чтобы наш текст был последним
+        await send_avito_message(avito_client, token, chat_id, NEED_SCREENSHOT_TEMPLATE)
+        preview = new_texts[-1][:80] if new_texts else "[без текста]"
+        log.info("Отправлено напоминание про скриншот в чат %s (на: %s)", chat_id, preview)
 
     if changed:
         state["welcomed_chats"] = list(welcomed)
+        state["screenshot_chats"] = list(screenshot_chats)
         save_state(state)
 
 
