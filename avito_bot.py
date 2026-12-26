@@ -14,6 +14,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
+# Убираем лишний шум от регулярных GET-запросов опроса в логах Bothost
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("avito-bot")
 
 AVITO_CLIENT_ID = os.getenv("AVITO_CLIENT_ID", "").strip()
@@ -26,10 +28,13 @@ STUDIO_AVITO_URL = os.getenv(
     "https://www.avito.ru/ufa/kvartiry/kvartira-studiya_20_m_1_krovat_3442635699",
 ).strip()
 
-# Опционально: уведомления администратору в MAX (если не заданы — пропускаются)
+# Односторонняя отправка скриншотов в MAX (НЕ читает входящие сообщения, поэтому
+# не конфликтует с вашим работающим «дэмо бот мах»)
+MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
 MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "").strip()
-MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "").strip()
-MAX_ADMIN_CHAT_ID = os.getenv("MAX_ADMIN_CHAT_ID", "").strip()
+MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "").strip()  # личный диалог с админом
+MAX_ADMIN_CHAT_ID = os.getenv("MAX_ADMIN_CHAT_ID", "").strip()  # или групповой чат админов
+MAX_SSL_VERIFY = os.getenv("MAX_SSL_VERIFY", "true").strip().lower() != "false"
 
 POLL_INTERVAL_SEC = float(os.getenv("POLL_INTERVAL_SEC", "8"))
 CHAIN_DELAY_SEC = float(os.getenv("CHAIN_DELAY_SEC", "0.8"))
@@ -39,7 +44,6 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "."))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / os.getenv("STATE_FILE", "bot_state.json")
 
-# Готовая цепочка шаблонов для первого сообщения гостя в объявлении «Комната»
 WELCOME_TEMPLATES = [
     "Здравствуйте! Это полноценная студия со своей ванной туалетом и кухней",
     (
@@ -67,8 +71,13 @@ _token_cache = {"access_token": None, "expires_at": 0.0}
 
 
 def load_state() -> dict:
+    empty = {
+        "welcomed_chats": [],
+        "processed_msg_ids": [],
+        "initialized": False,
+    }
     if not STATE_FILE.exists():
-        return {"welcomed_chats": [], "processed_msg_ids": [], "initialized": False}
+        return empty
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         return {
@@ -78,7 +87,7 @@ def load_state() -> dict:
         }
     except Exception as exc:
         log.warning("Не удалось прочитать %s: %s", STATE_FILE, exc)
-        return {"welcomed_chats": [], "processed_msg_ids": [], "initialized": False}
+        return empty
 
 
 def save_state(state: dict) -> None:
@@ -94,6 +103,16 @@ def save_state(state: dict) -> None:
         )
     except Exception as exc:
         log.warning("Не удалось сохранить %s: %s", STATE_FILE, exc)
+
+
+def max_enabled() -> bool:
+    return bool(MAX_BOT_TOKEN and (MAX_ADMIN_USER_ID or MAX_ADMIN_CHAT_ID))
+
+
+def _max_target_params() -> dict:
+    if MAX_ADMIN_CHAT_ID:
+        return {"chat_id": MAX_ADMIN_CHAT_ID}
+    return {"user_id": MAX_ADMIN_USER_ID}
 
 
 async def get_avito_token(client: httpx.AsyncClient) -> str:
@@ -159,18 +178,68 @@ async def send_welcome_chain(client: httpx.AsyncClient, token: str, chat_id: str
             await asyncio.sleep(CHAIN_DELAY_SEC)
 
 
-async def notify_admin_max(client: httpx.AsyncClient, text: str) -> None:
-    if not MAX_BOT_TOKEN or (not MAX_ADMIN_USER_ID and not MAX_ADMIN_CHAT_ID):
+async def upload_image_to_max(
+    max_client: httpx.AsyncClient,
+    avito_client: httpx.AsyncClient,
+    image_url: str,
+) -> dict | None:
+    """Скачивает скриншот с Авито и загружает его в MAX. Возвращает payload вложения или None."""
+    try:
+        img_resp = await avito_client.get(image_url)
+        img_resp.raise_for_status()
+        img_bytes = img_resp.content
+        content_type = img_resp.headers.get("content-type", "image/jpeg").split(";")[0]
+        ext = "png" if "png" in content_type else "jpg"
+
+        up_info = await max_client.post(
+            f"{MAX_API_BASE}/uploads",
+            params={"type": "image"},
+            headers={"Authorization": MAX_BOT_TOKEN},
+        )
+        up_info.raise_for_status()
+        upload_url = up_info.json().get("url")
+        if not upload_url:
+            return None
+
+        up_resp = await max_client.post(
+            upload_url,
+            files={"data": (f"screenshot.{ext}", img_bytes, content_type)},
+        )
+        up_resp.raise_for_status()
+        up_data = up_resp.json()
+        if "token" in up_data:
+            return {"token": up_data["token"]}
+        photos = up_data.get("photos")
+        if isinstance(photos, dict) and photos:
+            first_photo = next(iter(photos.values()))
+            if isinstance(first_photo, dict) and first_photo.get("token"):
+                return {"token": first_photo["token"]}
+    except Exception as exc:
+        log.warning("Не удалось загрузить картинку напрямую в MAX (%s), пробуем по URL", exc)
+    return None
+
+
+async def send_max_notification(
+    max_client: httpx.AsyncClient,
+    text: str,
+    attachments: list[dict] | None = None,
+) -> None:
+    """Односторонняя отправка уведомления админу в MAX (без чтения входящих событий)."""
+    if not max_enabled():
         return
-    params = {"chat_id": MAX_ADMIN_CHAT_ID} if MAX_ADMIN_CHAT_ID else {"user_id": MAX_ADMIN_USER_ID}
-    resp = await client.post(
-        "https://platform-api2.max.ru/messages",
-        params=params,
+
+    body: dict = {"text": text}
+    if attachments:
+        body["attachments"] = attachments
+
+    resp = await max_client.post(
+        f"{MAX_API_BASE}/messages",
+        params=_max_target_params(),
         headers={
             "Authorization": MAX_BOT_TOKEN,
             "Content-Type": "application/json",
         },
-        json={"text": text},
+        json=body,
     )
     resp.raise_for_status()
 
@@ -202,23 +271,26 @@ def _is_no_dates_message(text: str) -> bool:
     )
 
 
-async def poll_once(client: httpx.AsyncClient, state: dict) -> None:
-    token = await get_avito_token(client)
-    chats = await fetch_chats(client, token)
+async def avito_poll_once(
+    avito_client: httpx.AsyncClient,
+    max_client: httpx.AsyncClient,
+    state: dict,
+) -> None:
+    token = await get_avito_token(avito_client)
+    chats = await fetch_chats(avito_client, token)
 
     welcomed = set(state["welcomed_chats"])
     processed = set(state["processed_msg_ids"])
     changed = False
 
-    # На самом первом запуске помечаем все старые сообщения прочитанными,
-    # чтобы бот не разослал шаблоны старым гостям
+    # На самом первом запуске помечаем все старые сообщения как обработанные
     if not state["initialized"]:
         for chat in chats:
             chat_id = chat.get("id")
             if not chat_id:
                 continue
             welcomed.add(chat_id)
-            msgs = await fetch_messages(client, token, chat_id)
+            msgs = await fetch_messages(avito_client, token, chat_id)
             for m in msgs:
                 mid = str(m.get("id", ""))
                 if mid:
@@ -239,7 +311,6 @@ async def poll_once(client: httpx.AsyncClient, state: dict) -> None:
         if not chat_id:
             continue
 
-        # Проверяем, что чат относится к нужному объявлению
         item_id = (chat.get("context") or {}).get("value", {}).get("id")
         if item_id is not None:
             try:
@@ -248,11 +319,10 @@ async def poll_once(client: httpx.AsyncClient, state: dict) -> None:
             except (TypeError, ValueError):
                 continue
 
-        msgs = await fetch_messages(client, token, chat_id)
-        # Сортируем от старых к новым
+        msgs = await fetch_messages(avito_client, token, chat_id)
         msgs_sorted = sorted(msgs, key=lambda m: m.get("created", 0))
 
-        # Если мы уже отвечали в этом чате вручную — не шлём приветственную цепочку повторно
+        # Если уже отвечали вручную — не шлём приветственную цепочку повторно
         if chat_id not in welcomed:
             if any(m.get("author_id") == AVITO_USER_ID for m in msgs_sorted):
                 welcomed.add(chat_id)
@@ -271,59 +341,71 @@ async def poll_once(client: httpx.AsyncClient, state: dict) -> None:
             state["processed_msg_ids"].append(mid)
             changed = True
 
-            # Игнорируем системные и свои исходящие сообщения
             if msg_type == "system" or author_id == AVITO_USER_ID or direction == "out":
                 continue
 
             content = m.get("content") or {}
             text = str(content.get("text", "")).strip()
 
-            # 1. Гость прислал скриншот с ценой
+            # 1. Гость прислал скриншот с ценой — отправляем фото в MAX (односторонне)
             if msg_type == "image":
                 image_url = _extract_image_url(content)
-                await send_avito_message(client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE)
-                extra = f"\nСсылка на фото: {image_url}" if image_url else ""
-                await notify_admin_max(
-                    client,
-                    f"📸 Гость прислал скриншот с ценой!\n"
-                    f"Объявление: Комната ({TARGET_ITEM_ID})\n"
-                    f"Чат: {chat_id}{extra}",
-                )
-                log.info("Обработан скриншот в чате %s", chat_id)
+                await send_avito_message(avito_client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE)
+                log.info("Обработан скриншот в чате Авито %s", chat_id)
+
+                if max_enabled():
+                    attachments = None
+                    if image_url:
+                        uploaded_payload = await upload_image_to_max(max_client, avito_client, image_url)
+                        if uploaded_payload:
+                            attachments = [{"type": "image", "payload": uploaded_payload}]
+                            await asyncio.sleep(0.5)
+                        else:
+                            attachments = [{"type": "image", "payload": {"url": image_url}}]
+
+                    caption = (
+                        f"📸 Гость прислал скриншот с ценой!\n"
+                        f"Объявление: Комната ({TARGET_ITEM_ID})\n"
+                        f"Откройте чат в Авито и отправьте стоимость вручную."
+                    )
+                    if image_url and not attachments:
+                        caption += f"\n\nФото: {image_url}"
+
+                    try:
+                        await send_max_notification(max_client, caption, attachments=attachments)
+                        log.info("Скриншот отправлен в MAX (чат Авито %s)", chat_id)
+                    except Exception as exc:
+                        msg = str(exc)
+                        if "SSL" in msg or "CERTIFICATE" in msg.upper():
+                            log.error(
+                                "Ошибка SSL при отправке в %s. Добавьте переменную MAX_SSL_VERIFY=false на Bothost.",
+                                MAX_API_BASE,
+                            )
+                        else:
+                            log.warning("Не удалось отправить фото в MAX (%s), пробуем текстом", exc)
+                            try:
+                                fallback = caption + (f"\n\nСсылка на скриншот: {image_url}" if image_url else "")
+                                await send_max_notification(max_client, fallback)
+                            except Exception as exc2:
+                                log.error("Не удалось отправить даже текст в MAX: %s", exc2)
                 continue
 
             if not text:
                 continue
 
-            # 2. Первое сообщение гостя — отправляем цепочку из 4 шаблонов
+            # 2. Первое сообщение гостя — цепочка из 4 шаблонов
             if chat_id not in welcomed:
                 welcomed.add(chat_id)
-                await send_welcome_chain(client, token, chat_id)
-                await notify_admin_max(
-                    client,
-                    f"💬 Новый гость в объявлении «Комната» ({TARGET_ITEM_ID})\n"
-                    f"Чат: {chat_id}\n"
-                    f"Сообщение: {text}\n"
-                    f"Бот отправил шаблон со ссылкой на студию и запросил скриншот.",
-                )
+                await send_welcome_chain(avito_client, token, chat_id)
                 log.info("Отправлена цепочка из 4 шаблонов в новый чат %s", chat_id)
                 continue
 
             # 3. Если гость пишет, что пока без дат / узнаёт на будущее
             if _is_no_dates_message(text):
-                await send_avito_message(client, token, chat_id, NO_DATES_TEMPLATE)
-                await notify_admin_max(
-                    client,
-                    f"ℹ️ Гость пока без дат (чат {chat_id}, объявление {TARGET_ITEM_ID}):\n{text}",
-                )
+                await send_avito_message(avito_client, token, chat_id, NO_DATES_TEMPLATE)
                 log.info("Отправлен шаблон 'нет дат' в чат %s", chat_id)
                 continue
 
-            # 4. Прочие повторные сообщения — не спамим шаблонами
-            await notify_admin_max(
-                client,
-                f"💬 Повторное сообщение от гостя (Комната {TARGET_ITEM_ID}, чат {chat_id}):\n{text}",
-            )
             log.info("Новое повторное сообщение в чате %s: %s", chat_id, text[:80])
 
     if changed:
@@ -338,18 +420,21 @@ async def main() -> None:
         )
         raise SystemExit(1)
 
+    state = load_state()
     log.info(
-        "Запуск Авито-бота в режиме опроса (polling). Объявление: %s, интервал: %s сек., файл состояния: %s",
+        "Запуск Авито-бота. Объявление: %s, уведомления в MAX: %s, файл состояния: %s",
         TARGET_ITEM_ID,
-        POLL_INTERVAL_SEC,
+        "включены (только отправка скриншотов)" if max_enabled() else "выключены (нет MAX_BOT_TOKEN/ID)",
         STATE_FILE,
     )
-    state = load_state()
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with (
+        httpx.AsyncClient(timeout=20.0) as avito_client,
+        httpx.AsyncClient(timeout=30.0, verify=MAX_SSL_VERIFY) as max_client,
+    ):
         while True:
             try:
-                await poll_once(client, state)
+                await avito_poll_once(avito_client, max_client, state)
             except httpx.HTTPStatusError as exc:
                 log.error(
                     "Ошибка Avito API (%s): %s",
@@ -360,7 +445,7 @@ async def main() -> None:
                     _token_cache["access_token"] = None
                     _token_cache["expires_at"] = 0.0
             except Exception as exc:
-                log.exception("Ошибка в цикле опроса: %s", exc)
+                log.exception("Ошибка в цикле опроса Авито: %s", exc)
             await asyncio.sleep(POLL_INTERVAL_SEC)
 
 
