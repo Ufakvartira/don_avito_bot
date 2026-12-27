@@ -32,8 +32,8 @@ STUDIO_AVITO_URL = os.getenv(
 # не конфликтует с вашим работающим «дэмо бот мах»)
 MAX_API_BASE = os.getenv("MAX_API_BASE", "https://platform-api2.max.ru").rstrip("/")
 MAX_BOT_TOKEN = os.getenv("MAX_BOT_TOKEN", "").strip()
-MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "").strip()  # личный диалог с админом
-MAX_ADMIN_CHAT_ID = os.getenv("MAX_ADMIN_CHAT_ID", "").strip()  # или групповой чат админов
+MAX_ADMIN_USER_ID = os.getenv("MAX_ADMIN_USER_ID", "").strip()
+MAX_ADMIN_CHAT_ID = os.getenv("MAX_ADMIN_CHAT_ID", "").strip()
 MAX_SSL_VERIFY = os.getenv("MAX_SSL_VERIFY", "true").strip().lower() != "false"
 
 POLL_INTERVAL_SEC = float(os.getenv("POLL_INTERVAL_SEC", "8"))
@@ -77,9 +77,17 @@ SCREENSHOT_RECEIVED_TEMPLATE = (
     "Спасибо! Получили скриншот 🙂 Скоро проверим и напишем, какую скидку сможем сделать."
 )
 
-AFTER_SCREENSHOT_TEMPLATE = (
-    "Приняли! Скриншот уже у нас, скоро вернёмся с расчётом стоимости и скидки 🙂"
-)
+# Список известных текстов бота — чтобы отличать сообщения бота от ваших ручных ответов
+BOT_KNOWN_TEXTS = {
+    t.strip()
+    for t in (
+        *WELCOME_TEMPLATES,
+        NO_DATES_TEMPLATE,
+        NEED_SCREENSHOT_TEMPLATE,
+        SCREENSHOT_RECEIVED_TEMPLATE,
+        "Приняли! Скриншот уже у нас, скоро вернёмся с расчётом стоимости и скидки 🙂",
+    )
+}
 
 _token_cache = {"access_token": None, "expires_at": 0.0}
 
@@ -87,18 +95,22 @@ _token_cache = {"access_token": None, "expires_at": 0.0}
 def load_state() -> dict:
     empty = {
         "welcomed_chats": [],
-        "screenshot_chats": [],
+        "muted_chats": [],
         "processed_msg_ids": [],
+        "bot_sent_msg_ids": [],
         "initialized": False,
     }
     if not STATE_FILE.exists():
         return empty
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        # Старые screenshot_chats автоматически переносим в muted_chats
+        muted = set(data.get("muted_chats", [])) | set(data.get("screenshot_chats", []))
         return {
             "welcomed_chats": list(data.get("welcomed_chats", [])),
-            "screenshot_chats": list(data.get("screenshot_chats", [])),
+            "muted_chats": list(muted),
             "processed_msg_ids": list(data.get("processed_msg_ids", [])),
+            "bot_sent_msg_ids": list(data.get("bot_sent_msg_ids", [])),
             "initialized": bool(data.get("initialized", False)),
         }
     except Exception as exc:
@@ -110,8 +122,9 @@ def save_state(state: dict) -> None:
     try:
         payload = {
             "welcomed_chats": sorted(set(state["welcomed_chats"])),
-            "screenshot_chats": sorted(set(state["screenshot_chats"])),
+            "muted_chats": sorted(set(state["muted_chats"])),
             "processed_msg_ids": state["processed_msg_ids"][-2000:],
+            "bot_sent_msg_ids": state["bot_sent_msg_ids"][-2000:],
             "initialized": bool(state["initialized"]),
         }
         STATE_FILE.write_text(
@@ -178,7 +191,13 @@ async def fetch_messages(client: httpx.AsyncClient, token: str, chat_id: str) ->
     return data.get("messages", [])
 
 
-async def send_avito_message(client: httpx.AsyncClient, token: str, chat_id: str, text: str) -> None:
+async def send_avito_message(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    text: str,
+    state: dict,
+) -> None:
     url = f"https://api.avito.ru/messenger/v1/accounts/{AVITO_USER_ID}/chats/{chat_id}/messages"
     resp = await client.post(
         url,
@@ -186,11 +205,21 @@ async def send_avito_message(client: httpx.AsyncClient, token: str, chat_id: str
         json={"message": {"text": text}, "type": "text"},
     )
     resp.raise_for_status()
+    sent_id = str(resp.json().get("id", "")).strip()
+    if sent_id:
+        state["bot_sent_msg_ids"].append(sent_id)
+        if sent_id not in state["processed_msg_ids"]:
+            state["processed_msg_ids"].append(sent_id)
 
 
-async def send_welcome_chain(client: httpx.AsyncClient, token: str, chat_id: str) -> None:
+async def send_welcome_chain(
+    client: httpx.AsyncClient,
+    token: str,
+    chat_id: str,
+    state: dict,
+) -> None:
     for idx, msg in enumerate(WELCOME_TEMPLATES):
-        await send_avito_message(client, token, chat_id, msg)
+        await send_avito_message(client, token, chat_id, msg, state)
         if idx < len(WELCOME_TEMPLATES) - 1 and CHAIN_DELAY_SEC > 0:
             await asyncio.sleep(CHAIN_DELAY_SEC)
 
@@ -288,6 +317,14 @@ def _is_no_dates_message(text: str) -> bool:
     )
 
 
+def _is_bot_message(msg: dict, bot_sent_ids: set[str]) -> bool:
+    mid = str(msg.get("id", ""))
+    if mid and mid in bot_sent_ids:
+        return True
+    text = str((msg.get("content") or {}).get("text", "")).strip()
+    return bool(text and text in BOT_KNOWN_TEXTS)
+
+
 async def avito_poll_once(
     avito_client: httpx.AsyncClient,
     max_client: httpx.AsyncClient,
@@ -297,8 +334,9 @@ async def avito_poll_once(
     chats = await fetch_chats(avito_client, token)
 
     welcomed = set(state["welcomed_chats"])
-    screenshot_chats = set(state["screenshot_chats"])
+    muted = set(state["muted_chats"])
     processed = set(state["processed_msg_ids"])
+    bot_sent = set(state["bot_sent_msg_ids"])
     changed = False
 
     # На самом первом запуске помечаем все старые сообщения как обработанные
@@ -308,6 +346,7 @@ async def avito_poll_once(
             if not chat_id:
                 continue
             welcomed.add(chat_id)
+            muted.add(chat_id)
             msgs = await fetch_messages(avito_client, token, chat_id)
             for m in msgs:
                 mid = str(m.get("id", ""))
@@ -315,7 +354,7 @@ async def avito_poll_once(
                     processed.add(mid)
                     state["processed_msg_ids"].append(mid)
         state["welcomed_chats"] = list(welcomed)
-        state["screenshot_chats"] = list(screenshot_chats)
+        state["muted_chats"] = list(muted)
         state["initialized"] = True
         save_state(state)
         log.info(
@@ -341,32 +380,34 @@ async def avito_poll_once(
         msgs = await fetch_messages(avito_client, token, chat_id)
         msgs_sorted = sorted(msgs, key=lambda m: m.get("created", 0))
 
-        # Если уже отвечали вручную — не шлём приветственную цепочку повторно
-        if chat_id not in welcomed:
-            if any(m.get("author_id") == AVITO_USER_ID for m in msgs_sorted):
-                welcomed.add(chat_id)
-                changed = True
-
-        # Собираем все новые входящие сообщения гостя за этот цикл опроса,
-        # чтобы ответить ОДИН раз и наше сообщение всегда оставалось последним
+        # Собираем новые входящие сообщения и проверяем, не подключился ли к чату человек
         new_images: list[str] = []
         new_texts: list[str] = []
         has_other_incoming = False
+        human_replied = False
 
         for m in msgs_sorted:
             mid = str(m.get("id", ""))
-            if not mid or mid in processed:
+            if not mid:
                 continue
 
             msg_type = m.get("type")
             author_id = m.get("author_id")
             direction = m.get("direction")
+            is_outgoing = (author_id == AVITO_USER_ID) or (direction == "out")
+
+            if is_outgoing and msg_type != "system" and mid not in processed:
+                if not _is_bot_message(m, bot_sent):
+                    human_replied = True
+
+            if mid in processed:
+                continue
 
             processed.add(mid)
             state["processed_msg_ids"].append(mid)
             changed = True
 
-            if msg_type == "system" or author_id == AVITO_USER_ID or direction == "out":
+            if msg_type == "system" or is_outgoing:
                 continue
 
             content = m.get("content") or {}
@@ -379,15 +420,47 @@ async def avito_poll_once(
                 else:
                     has_other_incoming = True
 
+        # Если вы написали гостю вручную — бот навсегда замолкает в этом чате
+        if human_replied and chat_id not in muted:
+            muted.add(chat_id)
+            welcomed.add(chat_id)
+            changed = True
+            log.info("Админ вступил в диалог (чат %s) — автоответы бота отключены", chat_id)
+
         if not new_images and not new_texts and not has_other_incoming:
             continue
 
-        # 1. Пришёл скриншот (или несколько) — всегда пересылаем в MAX и подтверждаем гостю
+        # Если чат уже на ручном сопровождении — не перебиваем вас, но новые скриншоты всё равно шлём в MAX
+        if chat_id in muted:
+            if new_images and max_enabled():
+                for image_url in new_images:
+                    attachments = None
+                    if image_url:
+                        uploaded_payload = await upload_image_to_max(max_client, avito_client, image_url)
+                        if uploaded_payload:
+                            attachments = [{"type": "image", "payload": uploaded_payload}]
+                            await asyncio.sleep(0.5)
+                        else:
+                            attachments = [{"type": "image", "payload": {"url": image_url}}]
+                    caption = (
+                        f"📸 Гость прислал новый скриншот!\n"
+                        f"Объявление: Комната ({TARGET_ITEM_ID})\n"
+                        f"Бот в этом чате уже отключён (идёт живой диалог)."
+                    )
+                    try:
+                        await send_max_notification(max_client, caption, attachments=attachments)
+                        log.info("Повторный скриншот отправлен в MAX (чат %s)", chat_id)
+                    except Exception as exc:
+                        log.warning("Не удалось отправить повторный скриншот в MAX: %s", exc)
+            continue
+
+        # 1. Пришёл скриншот — подтверждаем, шлём в MAX и передаём чат вам (отключаем бота в этом чате)
         if new_images:
-            screenshot_chats.add(chat_id)
+            muted.add(chat_id)
             welcomed.add(chat_id)
-            await send_avito_message(avito_client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE)
-            log.info("Обработан скриншот (%d шт.) в чате Авито %s", len(new_images), chat_id)
+            changed = True
+            await send_avito_message(avito_client, token, chat_id, SCREENSHOT_RECEIVED_TEMPLATE, state)
+            log.info("Обработан скриншот (%d шт.) в чате %s — бот переведён в режим тишины", len(new_images), chat_id)
 
             if max_enabled():
                 for image_url in new_images:
@@ -403,7 +476,7 @@ async def avito_poll_once(
                     caption = (
                         f"📸 Гость прислал скриншот с ценой!\n"
                         f"Объявление: Комната ({TARGET_ITEM_ID})\n"
-                        f"Откройте чат в Авито и отправьте стоимость вручную."
+                        f"Бот в этом чате отключён — можно спокойно общаться с гостем."
                     )
                     if image_url and not attachments:
                         caption += f"\n\nФото: {image_url}"
@@ -430,30 +503,25 @@ async def avito_poll_once(
         # 2. Первое сообщение гостя — цепочка из 3 шаблонов
         if chat_id not in welcomed:
             welcomed.add(chat_id)
-            await send_welcome_chain(avito_client, token, chat_id)
+            changed = True
+            await send_welcome_chain(avito_client, token, chat_id, state)
             log.info("Отправлена цепочка из %d шаблонов в новый чат %s", len(WELCOME_TEMPLATES), chat_id)
             continue
 
-        # 3. Если гость уже прислал скриншот и пишет ещё что-то — мягко держим последнее слово
-        if chat_id in screenshot_chats:
-            await send_avito_message(avito_client, token, chat_id, AFTER_SCREENSHOT_TEMPLATE)
-            log.info("Отправлен ответ ожидания после скриншота в чат %s", chat_id)
-            continue
-
-        # 4. Если гость пишет, что пока без дат / узнаёт на будущее
+        # 3. Если гость пишет, что пока без дат / узнаёт на будущее
         if any(_is_no_dates_message(t) for t in new_texts):
-            await send_avito_message(avito_client, token, chat_id, NO_DATES_TEMPLATE)
+            await send_avito_message(avito_client, token, chat_id, NO_DATES_TEMPLATE, state)
             log.info("Отправлен шаблон 'нет дат' в чат %s", chat_id)
             continue
 
-        # 5. Любое другое повторное сообщение без скриншота — отвечаем, чтобы наш текст был последним
-        await send_avito_message(avito_client, token, chat_id, NEED_SCREENSHOT_TEMPLATE)
+        # 4. Повторное сообщение без скриншота и без вашего участия — отвечаем, чтобы быть последними
+        await send_avito_message(avito_client, token, chat_id, NEED_SCREENSHOT_TEMPLATE, state)
         preview = new_texts[-1][:80] if new_texts else "[без текста]"
         log.info("Отправлено напоминание про скриншот в чат %s (на: %s)", chat_id, preview)
 
     if changed:
         state["welcomed_chats"] = list(welcomed)
-        state["screenshot_chats"] = list(screenshot_chats)
+        state["muted_chats"] = list(muted)
         save_state(state)
 
 
